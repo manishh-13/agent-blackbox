@@ -1,0 +1,21 @@
+[project]
+name = "agent-blackbox"
+version = "0.0.1"
+description = "A flight recorder for AI agents: see every file your agent touched, and undo any step."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = []
+
+[project.scripts]
+blackbox = "agent_blackbox.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_blackbox"]
