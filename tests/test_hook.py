@@ -1,84 +1,112 @@
 import io
 import json
 
-from agent_blackbox import cli, hook, store
+from agent_blackbox import hook, store
 
 
-def send(tmp_path, **payload):
-    payload.setdefault("cwd", str(tmp_path))
-    payload.setdefault("session_id", "s1")
-    return hook.main(io.StringIO(json.dumps(payload)))
+def actions(db):
+    return [(e["action"], e["path"], e["status"]) for e in store.events(db)]
 
 
-def rows(tmp_path):
-    return store.events(store.connect(tmp_path))
-
-
-def test_records_file_tools_with_their_prompt(tmp_path):
-    send(tmp_path, hook_event_name="UserPromptSubmit", prompt="fix the bug")
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Read",
-         tool_input={"file_path": "/p/app.py"})
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Edit",
-         tool_input={"file_path": "/p/app.py", "old_string": "a", "new_string": "b"})
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Write",
-         tool_input={"file_path": "/p/new.py", "content": "x"})
-    got = [(r[2], r[4], r[6]) for r in rows(tmp_path)]
-    assert got == [
-        ("READ", "/p/app.py", "fix the bug"),
-        ("EDIT", "/p/app.py", "fix the bug"),
-        ("WRITE", "/p/new.py", "fix the bug"),
+def test_records_each_tool_with_the_prompt_that_caused_it(agent, project, db):
+    (project / "app.py").write_text("a\n")
+    agent.prompt("fix the bug")
+    agent.tool("Read", {"file_path": str(project / "app.py")})
+    agent.edit("app.py", "a", "b")
+    agent.write("new.py", "x")
+    rows = store.events(db)
+    assert [(e["action"], e["prompt"]) for e in rows] == [
+        ("READ", "fix the bug"), ("EDIT", "fix the bug"), ("CREATE", "fix the bug"),
     ]
 
 
-def test_shell_commands_keep_the_command_text(tmp_path):
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Bash",
-         tool_input={"command": "rm -rf old_tests"})
-    (_, _, action, tool, path, detail, _), = rows(tmp_path)
-    assert (action, tool, path, detail) == ("RUN", "Bash", None, "rm -rf old_tests")
+def test_edit_and_create_save_before_and_after(agent, project, db):
+    (project / "app.py").write_text("old\n")
+    agent.edit("app.py", "old", "new")
+    agent.write("new.py", "x")
+    (path, before, after), = store.get_changes(db, 1)
+    assert path == str((project / "app.py").resolve()) and before and after and before != after
+    (_, before, after), = store.get_changes(db, 2)
+    assert before is None and after
 
 
-def test_new_prompt_is_linked_to_later_events(tmp_path):
-    send(tmp_path, hook_event_name="UserPromptSubmit", prompt="first")
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Read",
-         tool_input={"file_path": "a"})
-    send(tmp_path, hook_event_name="UserPromptSubmit", prompt="second")
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Read",
-         tool_input={"file_path": "b"})
-    assert [r[6] for r in rows(tmp_path)] == ["first", "second"]
+def test_shell_command_changes_are_found_by_scanning(agent, project, db):
+    (project / "old").mkdir()
+    (project / "old" / "a.py").write_text("a")
+    (project / "old" / "b.py").write_text("b")
+    (project / "keep.py").write_text("k")
+
+    def rm():
+        for f in (project / "old").iterdir():
+            f.unlink()
+        (project / "old").rmdir()
+        (project / "made.txt").write_text("m")
+
+    agent.bash("rm -rf old && echo m > made.txt", rm)
+    changes = {p.split("/")[-1]: (b is None, a is None) for p, b, a in store.get_changes(db, 1)}
+    assert changes == {"a.py": (False, True), "b.py": (False, True), "made.txt": (True, False)}
 
 
-def test_unknown_tools_are_skipped(tmp_path):
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="WebFetch",
-         tool_input={"url": "https://example.com"})
-    assert rows(tmp_path) == []
+def test_read_only_commands_record_no_changes(agent, project, db):
+    (project / "a.py").write_text("a")
+    agent.bash("ls")
+    assert store.events(db)[0]["action"] == "RUN"
+    assert store.get_changes(db, 1) == []
 
 
-def test_bad_input_never_breaks_the_agent(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert hook.main(io.StringIO("this is not json")) == 0
-    assert (tmp_path / ".blackbox" / "errors.log").exists()
+def test_failed_tool_still_records_what_changed(agent, project, db):
+    agent.bash("make", lambda: (project / "half.o").write_text("x"), fail=True)
+    e = store.events(db)[0]
+    assert e["status"] == "failed"
+    assert len(store.get_changes(db, e["id"])) == 1
 
 
-def test_init_keeps_existing_settings_and_is_idempotent(tmp_path):
-    settings = tmp_path / ".claude" / "settings.local.json"
-    settings.parent.mkdir()
-    settings.write_text(json.dumps({"permissions": {"allow": ["Read"]}}))
-    cli.init(tmp_path)
-    cli.init(tmp_path)
-    data = json.loads(settings.read_text())
-    assert data["permissions"] == {"allow": ["Read"]}
-    for event in cli.HOOK_EVENTS:
-        assert len(data["hooks"][event]) == 1
-    assert (tmp_path / ".blackbox" / ".gitignore").read_text() == "*\n"
+def test_skips_noise_folders(agent, project, db):
+    agent.bash("npm install", lambda: ((project / "node_modules").mkdir(),
+                                       (project / "node_modules" / "x.js").write_text("x")))
+    assert store.get_changes(db, 1) == []
 
 
-def test_log_shows_project_relative_paths(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Read",
-         tool_input={"file_path": str(tmp_path / "src" / "app.py")})
-    send(tmp_path, hook_event_name="PostToolUse", tool_name="Read",
-         tool_input={"file_path": "/etc/hosts"})
-    cli.show_log(tmp_path)
-    out = capsys.readouterr().out
-    assert "READ    src/app.py" in out
-    assert "READ    /etc/hosts" in out
+def test_relative_paths_are_resolved_against_cwd(agent, project, db):
+    agent.tool("Write", {"file_path": "rel.txt", "content": "x"},
+               lambda: (project / "rel.txt").write_text("x"))
+    assert store.events(db)[0]["path"] == str((project / "rel.txt").resolve())
+
+
+def test_unknown_tools_are_skipped(agent, db):
+    agent.tool("WebFetch", {"url": "https://example.com"})
+    assert store.events(db) == []
+
+
+def test_bad_input_never_breaks_the_agent(project):
+    assert hook.main(io.StringIO("this is not json"), io.StringIO()) == 0
+    assert (project / ".blackbox" / "errors.log").exists()
+
+
+def test_internal_error_is_logged_not_raised(agent, project, monkeypatch):
+    monkeypatch.setattr(store, "add_event", lambda *a, **k: 1 / 0)
+    agent.tool("Read", {"file_path": str(project / "x")})
+    assert "ZeroDivisionError" in (project / ".blackbox" / "errors.log").read_text()
+
+
+def test_uses_claude_project_dir_when_agent_changed_folder(agent, project, monkeypatch):
+    sub = project / "sub"
+    sub.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    agent.send(hook_event_name="PostToolUse", tool_name="Read", cwd=str(sub),
+               tool_use_id="t1", tool_input={"file_path": "a"})
+    assert (project / ".blackbox" / "timeline.db").exists()
+    assert not (sub / ".blackbox").exists()
+
+
+def test_old_session_1_database_is_upgraded(project):
+    import sqlite3
+    (project / ".blackbox").mkdir()
+    old = sqlite3.connect(project / ".blackbox" / "timeline.db")
+    old.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, "
+                "session_id TEXT, prompt TEXT, action TEXT NOT NULL, tool TEXT, path TEXT, detail TEXT)")
+    old.execute("INSERT INTO events(ts, action) VALUES(1, 'READ')")
+    old.commit()
+    old.close()
+    db = store.connect(project)
+    assert store.events(db)[0]["status"] == "ok"
