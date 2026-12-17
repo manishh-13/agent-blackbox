@@ -78,7 +78,7 @@ These are blocked by default, for reads, writes, searches and shell commands tha
 
 `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH private keys (`id_rsa`, `id_ed25519`, ...), `.aws/credentials`, `.netrc`, `.pypirc`, `.npmrc`, `.git-credentials`, `.docker/config.json`, `.kube/config`
 
-`.env.example`, `.env.sample`, `.env.template` and `*.pub` are allowed. When the guard blocks something, the agent is told why and how you can allow it.
+Upper/lower case (`.ENV`), shell quote tricks (`.e''nv`) and wildcards that expand to a secret (`.e*v`) are caught too. `.env.example`, `.env.sample`, `.env.template` and `*.pub` are allowed. When the guard blocks something, the agent is told why and how you can allow it.
 
 ## Limits
 

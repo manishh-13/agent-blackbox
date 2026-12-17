@@ -8,6 +8,8 @@ example ".env" matches /project/.env and ".aws/credentials" matches
 """
 
 import fnmatch
+import glob
+import os
 import json
 import re
 from pathlib import Path
@@ -54,8 +56,10 @@ def add_rule(project, kind, pattern) -> None:
 
 
 def _matches(path: str, patterns) -> bool:
-    parts = Path(path.replace("\\", "/")).parts
+    # Case-insensitive: on macOS and Windows, ".ENV" opens the same file as ".env".
+    parts = Path(path.replace("\\", "/").lower()).parts
     for pattern in patterns:
+        pattern = pattern.lower()
         n = len(Path(pattern).parts)
         tail = "/".join(parts[-n:]) if n <= len(parts) else None
         if tail and fnmatch.fnmatch(tail, pattern):
@@ -68,6 +72,40 @@ def is_secret(path: str, rules) -> bool:
     return _matches(path, block) and not _matches(path, allow)
 
 
+def _could_be_secret(glob_token: str, project, rules) -> bool:
+    """A shell wildcard like `.e*v` is a secret if it can expand to one.
+
+    First, expand it the way the shell would, against files that exist (like the
+    shell, `*` alone skips dotfiles). Second, for wildcards with at least two real
+    letters, also check the secret names themselves, in case the file is elsewhere.
+    """
+    expanded = os.path.expanduser(glob_token)
+    try:
+        if os.path.isabs(expanded):
+            matches = glob.glob(expanded)
+        else:
+            matches = [os.path.join(project, m) for m in glob.glob(expanded, root_dir=project)]
+    except (OSError, ValueError):
+        matches = []
+    if any(is_secret(m, rules) for m in matches):
+        return True
+    name = Path(expanded).name.lower()
+    if sum(c not in "*?[]" for c in name) < 2:
+        return False
+    block, _ = rules
+    for pattern in block:
+        literal = Path(pattern).name.lower()
+        if not any(c in literal for c in "*?[") and fnmatch.fnmatch(literal, name):
+            return True
+    return False
+
+
+def _shell_tokens(command: str):
+    # Drop quotes first, so tricks like .e''nv or ".e"nv become .env again.
+    unquoted = command.replace("'", "").replace('"', "").replace("\\", "")
+    return TOKEN.findall(unquoted)
+
+
 def check(tool, tool_input, project):
     """Return a reason string if this tool call should be blocked, else None."""
     rules = load_rules(project)
@@ -77,7 +115,9 @@ def check(tool, tool_input, project):
             return f"{Path(target).name} looks like a secret file"
     if tool == "Bash":
         command = (tool_input or {}).get("command") or ""
-        for token in TOKEN.findall(command):
-            if is_secret(token, rules):
+        for token in _shell_tokens(command):
+            if is_secret(token, rules) or (
+                any(c in token for c in "*?[") and _could_be_secret(token, project, rules)
+            ):
                 return f"the command touches {Path(token).name}, which looks like a secret file"
     return None
